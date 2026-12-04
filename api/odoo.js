@@ -1699,7 +1699,9 @@ export default async function handler(req, res) {
         if (action === "adjust_stock") {
             const productId = Number(body.product_id) || 0;
             const locationId = Number(body.location_id) || 0;
-            const newQty = Number(body.quantity);
+            // vazio/nulo/booleano não pode virar 0 (Number("") e Number(null) dão 0 e zerariam o estoque)
+            const qtdInformada = body.quantity !== null && body.quantity !== undefined && typeof body.quantity !== "boolean" && String(body.quantity).trim() !== "";
+            const newQty = qtdInformada ? Number(body.quantity) : NaN;
             if (!productId || !locationId) return res.status(400).json({ error: "Produto e local são obrigatórios." });
             if (!isFinite(newQty) || newQty < 0) return res.status(400).json({ error: "Informe uma quantidade válida (0 ou mais)." });
 
@@ -1984,6 +1986,20 @@ export default async function handler(req, res) {
             if (items.some(l => !l.product_id || !(l.qty > 0))) return res.status(400).json({ error: "A quantidade de cada produto deve ser maior que zero." });
             if (new Set(items.map(l => l.product_id)).size !== items.length) return res.status(400).json({ error: "Há produtos repetidos na transferência." });
 
+            // Chave de "lançamento único" (igual à da venda): se a internet cair ou o tempo esgotar e o app repetir o envio,
+            // a transferência NÃO é feita duas vezes. Fica guardada na "Origem" da transferência.
+            const chaveTr = (typeof body.client_key === "string" && /^[\w-]{8,64}$/.test(body.client_key)) ? "app:" + body.client_key : null;
+            if (chaveTr) {
+                const previas = await execute("stock.picking", "search_read", [[["origin", "=", chaveTr], ["state", "!=", "cancel"]]], { fields: ["id", "name", "state"] });
+                const concluida = (previas || []).find(x => x.state === "done");
+                if (concluida) return res.status(200).json({ success: true, id: concluida.id, name: concluida.name, repeated: true });
+                // sobrou uma tentativa que não terminou (nada foi movido): cancela e refaz com o que está na tela agora
+                for (const x of (previas || [])) {
+                    try { await execute("stock.picking", "action_cancel", [[x.id]]); }
+                    catch (e) { return res.status(500).json({ error: "Uma tentativa anterior (" + x.name + ") ficou pela metade e não pôde ser cancelada: " + e.message + " Confira no Odoo." }); }
+                }
+            }
+
             // confere o saldo de cada produto na origem
             const quants = await execute("stock.quant", "search_read", [[
                 ["location_id", "child_of", srcId],
@@ -2016,12 +2032,14 @@ export default async function handler(req, res) {
                     location_dest_id: dstId
                 })]);
             }
-            const pickingId = await execute("stock.picking", "create", [{
+            const pickingVals = {
                 picking_type_id: type.id,
                 location_id: srcId,
                 location_dest_id: dstId,
                 move_ids: moveCmds
-            }]);
+            };
+            if (chaveTr) pickingVals.origin = chaveTr;
+            const pickingId = await execute("stock.picking", "create", [pickingVals]);
 
             try {
                 await execute("stock.picking", "action_confirm", [[pickingId]]);

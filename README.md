@@ -32,6 +32,7 @@ Nunca coloque usuário, senha ou chave de API dentro do código.
 
 - **Sem internet:** o app é bloqueado por uma tela de aviso e libera sozinho quando a conexão volta. Nada é enviado enquanto estiver sem conexão.
 - **Venda não duplica:** cada venda nova leva uma chave única. Se a internet cair no meio e o envio for repetido, o servidor reaproveita a mesma venda e conclui o que faltou (entrega e fatura).
+- **Transferência não duplica:** cada transferência leva uma chave única (guardada na "Origem" dela). Se a internet cair e o envio for repetido, o servidor devolve a transferência já concluída em vez de mover o estoque de novo.
 - **Pagamento não duplica:** o app envia o saldo que a fatura tinha na tela; se o saldo no Odoo já for outro (pagamento já registrado), o servidor recusa (erro 409) e o app recarrega a venda.
 - **Edição de venda lançada é retomável:** o Odoo não permite "tudo ou nada" entre várias chamadas. Se algo falhar no meio, tocar em "Salvar alterações" de novo conclui a entrega e a fatura que ficaram diferentes do pedido.
 - **Estoque:** não é possível lançar nem aumentar uma venda acima do saldo do local (o app e o servidor conferem). Quantidade em estoque igual ou menor que 1 aparece em vermelho.

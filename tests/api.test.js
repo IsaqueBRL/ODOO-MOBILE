@@ -364,3 +364,66 @@ test("histórico de transferências: sem 'limit' o padrão é 3", async () => {
     assert.equal(r.json.has_more, false);
     assert.equal(feitas("stock.picking", "search_read")[0].kwargs.limit, 4);
 });
+
+test("adjust_stock: quantidade vazia, nula ou booleana é recusada (não zera o estoque)", async () => {
+    for (const q of ["", "  ", null, undefined, true, "abc"]) {
+        instalarOdoo();
+        const r = await chamar({ action: "adjust_stock", product_id: 5, location_id: 20, quantity: q });
+        assert.equal(r.status, 400, "quantity=" + JSON.stringify(q));
+        assert.equal(feitas("stock.quant", "write").length + feitas("stock.quant", "create").length, 0);
+    }
+});
+
+test("adjust_stock: zero digitado de propósito continua valendo", async () => {
+    instalarOdoo();
+    let somas = 0;
+    respostas["stock.quant.search_read"] = (args) => {
+        const dom = JSON.stringify(args[0]);
+        if (dom.includes('"child_of"')) return somas++ === 0 ? [{ quantity: 3 }] : [{ quantity: 0 }];
+        return [{ id: 9, quantity: 3 }];
+    };
+    const r = await chamar({ action: "adjust_stock", product_id: 5, location_id: 20, quantity: 0 });
+    assert.equal(r.status, 200);
+    assert.equal(feitas("stock.quant", "write").length, 1);
+});
+
+const prepararTransferencia = () => {
+    respostas["stock.quant.search_read"] = [{ product_id: [5, "BALA"], quantity: 10 }];
+    respostas["stock.picking.type.search_read"] = [{ id: 2, name: "Interna", default_location_src_id: [20, "x"], default_location_dest_id: [21, "y"] }];
+    respostas["product.product.search_read"] = [{ id: 5, display_name: "BALA" }];
+    respostas["stock.picking.create"] = 70;
+    respostas["stock.move.search_read"] = [{ id: 1, product_uom_qty: 2, quantity: 2 }];
+};
+
+test("quick_transfer: repetição com a mesma chave NÃO transfere de novo", async () => {
+    instalarOdoo();
+    prepararTransferencia();
+    respostas["stock.picking.search_read"] = [{ id: 70, name: "WH/INT/7", state: "done" }];
+    const r = await chamar({ action: "quick_transfer", client_key: "chave-1234567890", location_id: 20, location_dest_id: 21, lines: [{ product_id: 5, qty: 2 }] });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.repeated, true);
+    assert.equal(r.json.name, "WH/INT/7");
+    assert.equal(feitas("stock.picking", "create").length, 0);
+    assert.equal(feitas("stock.picking", "button_validate").length, 0);
+});
+
+test("quick_transfer: tentativa anterior pela metade é cancelada e a nova é criada com a chave", async () => {
+    instalarOdoo();
+    prepararTransferencia();
+    respostas["stock.picking.search_read"] = [{ id: 66, name: "WH/INT/6", state: "assigned" }];
+    respostas["stock.picking.read"] = [{ state: "done", name: "WH/INT/7" }];
+    const r = await chamar({ action: "quick_transfer", client_key: "chave-1234567890", location_id: 20, location_dest_id: 21, lines: [{ product_id: 5, qty: 2 }] });
+    assert.equal(r.status, 200);
+    assert.equal(feitas("stock.picking", "action_cancel")[0].args[0][0], 66);
+    const criado = feitas("stock.picking", "create")[0].args[0];
+    assert.equal(criado.origin, "app:chave-1234567890");
+});
+
+test("quick_transfer: sem chave continua funcionando como antes", async () => {
+    instalarOdoo();
+    prepararTransferencia();
+    respostas["stock.picking.read"] = [{ state: "done", name: "WH/INT/7" }];
+    const r = await chamar({ action: "quick_transfer", location_id: 20, location_dest_id: 21, lines: [{ product_id: 5, qty: 2 }] });
+    assert.equal(r.status, 200);
+    assert.equal(feitas("stock.picking", "create")[0].args[0].origin, undefined);
+});

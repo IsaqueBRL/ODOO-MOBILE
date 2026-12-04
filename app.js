@@ -2,10 +2,14 @@
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 // Lê números digitados no padrão brasileiro: "1.234,50" -> 1234.5, "10,5" -> 10.5, "10.5" -> 10.5
-const parseBR = v => {
+// Igual ao parseBR, mas devolve NaN quando o campo está vazio ou não é um número (para não confundir "vazio" com 0)
+const parseBRouNaN = v => {
     let t = String(v ?? '').trim().replace(/\s/g, '');
     if (t.includes(',')) t = t.replace(/\./g, '').replace(',', '.');
-    const n = parseFloat(t);
+    return /^-?\d+(\.\d*)?$/.test(t) ? parseFloat(t) : NaN;
+};
+const parseBR = v => {
+    const n = parseBRouNaN(v);
     return Number.isFinite(n) ? n : 0;
 };
 const brl = n => 'R$ ' + (Number(n) || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -401,7 +405,7 @@ function fecharAjuste() { $('ajBg').classList.remove('show'); ajProduto = null; 
 
 async function salvarAjuste() {
     if (!ajProduto) return;
-    const qtd = parseBR($('ajQtd').value);
+    const qtd = parseBRouNaN($('ajQtd').value);     // campo vazio ou com letras NÃO pode virar 0 (zeraria o estoque)
     if (isNaN(qtd) || qtd < 0) return toast('Informe uma quantidade válida (0 ou mais).', 'err');
     if (qtd === ajProduto.atual) return fecharAjuste();
     if (!(await garantirLocalDeEstoque())) return toast('Não foi possível identificar o local de estoque.', 'err');
@@ -452,7 +456,7 @@ function escolherAdicionar(id) {
 
 
 /* ============ Transferências entre locais ============ */
-let trf = { origem: '', destino: '', produtos: [], linhas: [], pickUid: null };
+let trf = { origem: '', destino: '', produtos: [], linhas: [], pickUid: null, chave: null };
 let trUid = 0;
 
 function abrirTransferencias() {
@@ -468,7 +472,7 @@ function abrirTransferencias() {
         $('trOrigem').innerHTML = whs.map(w => `<option value="${w.lot_stock_id[0]}">${esc(w.name)}</option>`).join('');
         $('trDestino').innerHTML = '<option value="">Escolha o destino...</option>' + whs.map(w => `<option value="${w.lot_stock_id[0]}">${esc(w.name)}</option>`).join('');
         $('trOrigem').value = origemPadrao;
-        trf = { origem: origemPadrao, destino: '', produtos: [], linhas: [], pickUid: null };
+        trf = { origem: origemPadrao, destino: '', produtos: [], linhas: [], pickUid: null, chave: novaChave() };
         travarLocaisIguais();
         adicionarLinhaTransf();
         abrir('transfer');
@@ -621,19 +625,22 @@ async function salvarTransferencia() {
     const d = await api('quick_transfer', {
         location_id: Number(trf.origem),
         location_dest_id: Number(trf.destino),
-        lines: linhas.map(l => ({ product_id: l.pid, qty: l.qty }))
+        lines: linhas.map(l => ({ product_id: l.pid, qty: l.qty })),
+        client_key: trf.chave || (trf.chave = novaChave())     // mesma chave nas repetições: o servidor não transfere duas vezes
     });
     btn.disabled = false;
     btn.textContent = '🔁 Transferir Estoque';
     if (d.success) {
         prodCache = {};
-        toast('Transferência concluída!', 'ok');
+        toast(d.repeated ? 'Esta transferência já tinha sido concluída (não foi repetida).' : 'Transferência concluída!', 'ok');
+        trf.chave = novaChave();      // próxima transferência = chave nova
         trf.linhas = [];
         adicionarLinhaTransf();
         carregarProdutosTransf();   // saldos atualizados
         carregarHistoricoTransf();
     } else {
-        toast(d.error || 'Erro ao transferir.', 'err');
+        const repetivel = d.offline || !d._status || d._status >= 500;
+        toast((d.error || 'Erro ao transferir.') + (repetivel && !d.offline ? ' Se tentar de novo, a transferência não será duplicada.' : ''), 'err');
     }
 }
 
@@ -1316,9 +1323,10 @@ async function abrirPagamento(invoiceId, total) {
     const pCred = api('get_customer_credit', { invoice_id: invoiceId });
     if (!diariosCache) {
         const d = await api('get_payment_journals');
-        diariosCache = d.result || [];
+        // só guarda se veio uma lista com contas: uma falha passageira não pode travar os pagamentos até reabrir o app
+        diariosCache = (d.result && d.result.length) ? d.result : null;
+        if (!diariosCache) { toast(d.error || 'Nenhuma conta de pagamento encontrada.', 'err'); pagFatura = null; return; }
     }
-    if (diariosCache.length === 0) { toast('Nenhuma conta de pagamento encontrada.', 'err'); pagFatura = null; return; }
     let ultima = null;
     try { ultima = localStorage.getItem('ultimaContaPgto'); } catch (e) {}
     const conta = diariosCache.some(c => String(c.id) === String(ultima)) ? String(ultima) : String(diariosCache[0].id);

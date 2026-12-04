@@ -85,7 +85,7 @@
         <div class="rd"><b id="resVendido">R$ 0,00</b><span>Faturado hoje</span></div>
         <div class="rd"><b id="resQtd">0</b><span>Vendas hoje</span></div>
     </div>
- <input type="text" id="venBusca" placeholder="Número do pedido ou cliente..." oninput="debounce('ven', () => carregarVendas(true))">
+ <input type="text" id="venBusca" placeholder="Número do pedido ou cliente..." oninput="debounce('ven', () => carregarVendas())">
     <div class="chips">
         <button class="chip" data-st="last" onclick="escolherStatus('last')">Últimas</button>
         <button class="chip" data-st="all" onclick="escolherStatus('all')">Todas</button>
