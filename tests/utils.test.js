@@ -70,3 +70,21 @@ test("faltaDeEstoque acusa só o que passa do saldo", () => {
     assert.deepEqual(f, [{ product_id: 2, pedido: 3, disponivel: 2 }, { product_id: 3, pedido: 1, disponivel: 0 }]);
     assert.deepEqual(faltaDeEstoque({ 1: 1 }, { 1: 1 }), []);
 });
+
+import { readFileSync } from "node:fs";
+const fonte = readFileSync(new URL("../app.js", import.meta.url), "utf8");
+const trecho = fonte.slice(fonte.indexOf("const parseBRouNaN"), fonte.indexOf("const brl"));
+const { parseBRouNaN, parseBR } = new Function(trecho + "; return { parseBRouNaN, parseBR };")();
+
+test("parseBR: '1.500' são mil e quinhentos, não 1,5", () => {
+    assert.equal(parseBR("1.500"), 1500);
+    assert.equal(parseBR("1.234.567"), 1234567);
+    assert.equal(parseBR("1.234,50"), 1234.5);
+    assert.equal(parseBR("10,5"), 10.5);
+    assert.equal(parseBR("10.5"), 10.5);
+    assert.equal(parseBR("0.500"), 0.5);
+    assert.equal(parseBR("12.50"), 12.5);
+    assert.equal(parseBR("1500"), 1500);
+    assert.ok(Number.isNaN(parseBRouNaN("")));
+    assert.ok(Number.isNaN(parseBRouNaN("abc")));
+});

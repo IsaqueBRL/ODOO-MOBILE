@@ -13,13 +13,14 @@ let respostas = {};      // "modelo.metodo" -> função(args, kwargs) | valor
 let authCalls = 0;
 const realFetch = globalThis.fetch;
 
+const resp = (obj, status = 200) => ({ status, text: async () => JSON.stringify(obj), json: async () => obj });
 function instalarOdoo() {
     calls = []; respostas = {}; authCalls = 0;
     globalThis.fetch = async (_url, opts) => {
         const { params } = JSON.parse(opts.body);
         if (params.service === "common") {
             authCalls++;
-            return { status: 200, json: async () => ({ result: 7 }) };
+            return resp({ result: 7 });
         }
         const [, , , model, odooMethod, args, kwargs] = params.args;
         calls.push({ model, odooMethod, args, kwargs: kwargs || {} });
@@ -27,10 +28,10 @@ function instalarOdoo() {
         let result;
         if (typeof h === "function") {
             try { result = await h(args, kwargs || {}); }
-            catch (e) { return { status: 200, json: async () => ({ error: e.rpc || { message: e.message, data: { message: e.message } } }) }; }
+            catch (e) { return resp({ error: e.rpc || { message: e.message, data: { message: e.message } } }); }
         } else if (h !== undefined) result = h;
         else result = odooMethod === "search_read" || odooMethod === "read" || odooMethod === "read_group" ? [] : true;
-        return { status: 200, json: async () => ({ result }) };
+        return resp({ result });
     };
 }
 test.after(() => { globalThis.fetch = realFetch; });
@@ -426,4 +427,102 @@ test("quick_transfer: sem chave continua funcionando como antes", async () => {
     const r = await chamar({ action: "quick_transfer", location_id: 20, location_dest_id: 21, lines: [{ product_id: 5, qty: 2 }] });
     assert.equal(r.status, 200);
     assert.equal(feitas("stock.picking", "create")[0].args[0].origin, undefined);
+});
+
+test("Odoo devolvendo HTML (502/504): leitura tenta de novo e dá mensagem clara em português", async () => {
+    instalarOdoo();
+    let n = 0;
+    globalThis.fetch = async (_u, opts) => {
+        const { params } = JSON.parse(opts.body);
+        if (params.service === "common") return resp({ result: 7 });
+        n++;
+        return { status: 502, text: async () => "<html>Bad Gateway</html>" };
+    };
+    const r = await chamar({ action: "get_stock", location_id: 5 });
+    assert.equal(r.status, 500);
+    assert.match(r.json.error, /inesperado/);
+    assert.ok(!/Unexpected token|JSON/.test(r.json.error));
+    assert.ok(n >= 3);                        // leitura: tenta mais de uma vez
+});
+
+test("Odoo devolvendo HTML numa ESCRITA: não repete e avisa que pode ter sido salva", async () => {
+    instalarOdoo();
+    let n = 0;
+    respostas["stock.quant.search_read"] = [];
+    const antes = globalThis.fetch;
+    globalThis.fetch = async (u, opts) => {
+        const { params } = JSON.parse(opts.body);
+        if (params.service === "common") return resp({ result: 7 });
+        const [, , , , m] = params.args;
+        if (m === "create" || m === "write" || m === "action_validate" || m === "button_validate") { n++; return { status: 504, text: async () => "<html>Gateway Timeout</html>" }; }
+        return antes(u, opts);
+    };
+    const r = await chamar({ action: "quick_transfer", location_id: 20, location_dest_id: 21, lines: [{ product_id: 5, qty: 2 }] });
+    assert.ok(r.status >= 400);
+    assert.ok(n <= 1);
+    if (n === 1) assert.match(r.json.error, /pode ou não ter sido salva/);
+});
+
+test("get_sales_summary dia=hoje usa o dia de Manaus, não o do servidor/aparelho", async () => {
+    instalarOdoo();
+    const realNow = Date.now;
+    Date.now = () => Date.UTC(2026, 11, 10, 2, 0, 0);          // 10/12 02:00 UTC = 09/12 22:00 em Manaus
+    try {
+        respostas["sale.order.read_group"] = [{ amount_total: 10 }];
+        respostas["sale.order.search_count"] = 1;
+        const r = await chamar({ action: "get_sales_summary", dia: "hoje", warehouse_id: 1 });
+        assert.equal(r.status, 200);
+        const dom = feitas("sale.order", "search_count")[0].args[0];
+        const de = dom.find(t => t[0] === "date_order" && t[1] === ">=")[2];
+        const ate = dom.find(t => t[0] === "date_order" && t[1] === "<")[2];
+        assert.equal(de, "2026-12-09 04:00:00");
+        assert.equal(ate, "2026-12-10 04:00:00");
+    } finally { Date.now = realNow; }
+});
+
+test("estorno: crédito do cliente guardado pelo app NÃO é cancelado como pagamento (mesmo conciliado na hora)", async () => {
+    instalarOdoo();
+    const agora = "2026-12-09 12:00:00";
+    respostas["sale.order.read"] = [{ invoice_ids: [10], state: "sale" }];
+    respostas["account.move.search_read"] = [{ id: 10, name: "INV/1", ref: "", payment_reference: "INV/1", move_type: "out_invoice", amount_total: 100, amount_residual: 0 }];
+    respostas["account.move.line.search_read"] = [{ id: 100 }];
+    respostas["account.partial.reconcile.search_read"] = [
+        { id: 1, debit_move_id: [100, "x"], credit_move_id: [200, "x"], amount: 60, create_date: agora },
+        { id: 2, debit_move_id: [100, "x"], credit_move_id: [300, "x"], amount: 40, create_date: agora }
+    ];
+    respostas["account.move.line.read"] = [{ id: 200, move_id: [20, "P1"] }, { id: 300, move_id: [30, "P2"] }];
+    respostas["account.payment.search_read"] = (args) => {
+        const mid = args[0].find(t => t[0] === "move_id")[2];
+        return mid === 20
+            ? [{ id: 5, name: "PAY/1", amount: 60, state: "posted", journal_id: [1, "Pix"], create_date: agora, reconciled_invoice_ids: [10] }]
+            : [{ id: 6, name: "PAY/2", amount: 40, state: "posted", journal_id: [1, "Pix"], create_date: agora, reconciled_invoice_ids: [10] }];
+    };
+    respostas["account.move.read"] = (args) => [{ ref: args[0][0] === 20 ? "INV/1" : "Crédito do cliente - INV/0" }];
+    const r = await chamar({ action: "preview_revert_sale", order_id: 1 });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.json.pagamentos.map(p => p.nome), ["PAY/1"]);
+    assert.equal(r.json.credito, 40);
+});
+
+test("estorno: pagamento antigo conciliado com a fatura mas de outra referência é crédito (sem depender de 30 s)", async () => {
+    instalarOdoo();
+    const agora = "2026-12-09 12:00:00";
+    respostas["sale.order.read"] = [{ invoice_ids: [10], state: "sale" }];
+    respostas["account.move.search_read"] = [{ id: 10, name: "INV/1", ref: "", payment_reference: "INV/1", move_type: "out_invoice", amount_total: 50, amount_residual: 0 }];
+    respostas["account.move.line.search_read"] = [{ id: 100 }];
+    respostas["account.partial.reconcile.search_read"] = [{ id: 1, debit_move_id: [100, "x"], credit_move_id: [200, "x"], amount: 50, create_date: agora }];
+    respostas["account.move.line.read"] = [{ id: 200, move_id: [20, "P1"] }];
+    respostas["account.payment.search_read"] = [{ id: 5, name: "PAY/9", amount: 50, state: "posted", journal_id: [1, "Pix"], create_date: agora, reconciled_invoice_ids: [10] }];
+    respostas["account.move.read"] = [{ ref: "Adiantamento maria" }];
+    const r = await chamar({ action: "preview_revert_sale", order_id: 1 });
+    assert.deepEqual(r.json.pagamentos, []);
+    assert.equal(r.json.credito, 50);
+});
+
+test("estorno: a busca de faturas exclui notas de crédito (out_invoice apenas)", async () => {
+    instalarOdoo();
+    respostas["sale.order.read"] = [{ invoice_ids: [10, 11], state: "sale" }];
+    await chamar({ action: "preview_revert_sale", order_id: 1 });
+    const dom = feitas("account.move", "search_read")[0].args[0];
+    assert.ok(dom.some(t => t[0] === "move_type" && t[2] === "out_invoice"));
 });

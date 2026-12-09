@@ -1,11 +1,13 @@
 /* ============ Utilidades ============ */
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-// Lê números digitados no padrão brasileiro: "1.234,50" -> 1234.5, "10,5" -> 10.5, "10.5" -> 10.5
+// Lê números digitados no padrão brasileiro: "1.234,50" -> 1234.5, "1.500" -> 1500, "10,5" -> 10.5, "10.5" -> 10.5
 // Igual ao parseBR, mas devolve NaN quando o campo está vazio ou não é um número (para não confundir "vazio" com 0)
 const parseBRouNaN = v => {
     let t = String(v ?? '').trim().replace(/\s/g, '');
     if (t.includes(',')) t = t.replace(/\./g, '').replace(',', '.');
+    // sem vírgula: "1.500" e "1.234.567" são milhares no padrão brasileiro (1500); "10.5" e "0.500" continuam decimais
+    else if (/^[1-9]\d{0,2}(\.\d{3})+$/.test(t)) t = t.replace(/\./g, '');
     return /^-?\d+(\.\d*)?$/.test(t) ? parseFloat(t) : NaN;
 };
 const parseBR = v => {
@@ -659,9 +661,8 @@ function abrirVendas() {
 async function carregarResumoDia() {
     const caixa = document.querySelector('.resumo-dia');
     if (caixa) caixa.classList.add('carregando');
-    const ini = new Date(); ini.setHours(0, 0, 0, 0);
-    const fim = new Date(ini); fim.setDate(fim.getDate() + 1);
-    const d = await api('get_sales_summary', { warehouse_id: meuLocal ? meuLocal.wh.id : '', date_from: ini.toISOString(), date_to: fim.toISOString() });
+    // "hoje" é decidido pelo servidor, no fuso da loja (Manaus), e não pelo relógio do aparelho
+    const d = await api('get_sales_summary', { warehouse_id: meuLocal ? meuLocal.wh.id : '', dia: 'hoje' });
     if (caixa) caixa.classList.remove('carregando');
     if (d && d.total !== undefined) {
         $('resVendido').textContent = brl(d.total);
@@ -1013,9 +1014,10 @@ async function abrirEdicaoVendaInterno(id) {
     if (new Set(prodIds).size !== prodIds.length) return falha('Esta venda tem o mesmo produto em mais de uma linha. Edite-a pelo computador.');
     if (!Array.isArray(o.warehouse_id)) return falha('A venda não tem local de estoque definido.');
 
-    const faturaAtiva = (d.invoices || []).find(i => i.state !== 'cancel');
-    const travada = (d.invoices || []).some(i => i.state !== 'cancel' && ['paid', 'in_payment', 'partial'].includes(i.payment_state));
-    const ativas = (d.invoices || []).filter(i => i.state !== 'cancel');
+    // notas de crédito (out_refund) não são a fatura da venda: não entram na escolha da fatura a pagar nem no travamento
+    const ativas = (d.invoices || []).filter(i => i.state !== 'cancel' && i.move_type !== 'out_refund');
+    const faturaAtiva = ativas[0];
+    const travada = ativas.some(i => ['paid', 'in_payment', 'partial'].includes(i.payment_state));
     const quitada = ativas.length > 0 && ativas.every(i => ['paid', 'in_payment'].includes(i.payment_state));
     const vencAtual = (faturaAtiva && faturaAtiva.invoice_date_due) || o.validity_date || '';
     const dt = new Date(String(o.date_order || '').replace(' ', 'T') + 'Z');

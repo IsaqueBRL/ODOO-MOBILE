@@ -3,7 +3,7 @@
 // Guarda só o "shell" (HTML, CSS, JS, manifest e ícones). Os dados (estoque, vendas, clientes)
 // vêm sempre da API /api/odoo em tempo real, então o app precisa de internet para funcionar de verdade.
 
-const CACHE_NAME = "deuris-mobile-v4";
+const CACHE_NAME = "deuris-mobile-v5";
 const TEMPO_REDE_MS = 3000;   // rede lenta: depois disso usa a cópia guardada, em vez de deixar o app travado
 const SHELL = ["/", "/index.html", "/style.css", "/app.js", "/manifest.json", "/icon-192.png", "/icon-512.png", "/icon-maskable-512.png"];
 

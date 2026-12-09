@@ -36,9 +36,19 @@ async function rpc(service, method, args, idempotent = false) {
                 await new Promise(ok => setTimeout(ok, 300 * (t + 1)));
                 continue;
             }
-            return await r.json();
+            const texto = await r.text();
+            try {
+                return JSON.parse(texto);
+            } catch (e) {
+                // 502/504 do servidor ou da hospedagem costumam vir como página HTML, não JSON
+                const err = new Error(idempotent
+                    ? "O Odoo respondeu algo inesperado (HTTP " + r.status + "). Tente novamente em instantes."
+                    : "O Odoo respondeu algo inesperado (HTTP " + r.status + "). Essa operação pode ou não ter sido salva: confira no Odoo antes de repetir.");
+                err.naoJson = true;
+                throw err;
+            }
         } catch (e) {
-            ultimo = e.name === "AbortError" ? new Error("O Odoo demorou demais para responder.") : e;
+            ultimo = e.name === "AbortError" ? new Error(idempotent ? "O Odoo demorou demais para responder." : "O Odoo demorou demais para responder. A operação pode ou não ter sido salva: confira antes de repetir.") : e;
             if (t < tentativas - 1) await new Promise(ok => setTimeout(ok, 300 * (t + 1)));
         } finally { clearTimeout(to); }
     }
@@ -985,7 +995,7 @@ export default async function handler(req, res) {
                 const pedF = await execute("sale.order", "read", [[oid]], { fields: ["invoice_ids"] });
                 const idsF = (pedF && pedF[0] && pedF[0].invoice_ids) || [];
                 if (idsF.length > 0) {
-                    const postadas = await execute("account.move", "search_read", [[["id", "in", idsF], ["state", "=", "posted"]]], { fields: ["id", "name", "amount_total", "amount_residual"] });
+                    const postadas = await execute("account.move", "search_read", [[["id", "in", idsF], ["state", "=", "posted"], ["move_type", "=", "out_invoice"]]], { fields: ["id", "name", "amount_total", "amount_residual"] });
                     for (const f of (postadas || [])) {
                         const pago = r2(Number(f.amount_total) - Number(f.amount_residual));
                         try {
@@ -1096,7 +1106,7 @@ export default async function handler(req, res) {
             if (!ped || !ped[0]) return null;
             const idsF = ped[0].invoice_ids || [];
             const faturas = idsF.length
-                ? (await execute("account.move", "search_read", [[["id", "in", idsF], ["state", "=", "posted"]]], { fields: ["id", "name", "amount_total", "amount_residual"] })) || []
+                ? (await execute("account.move", "search_read", [[["id", "in", idsF], ["state", "=", "posted"], ["move_type", "=", "out_invoice"]]], { fields: ["id", "name", "ref", "payment_reference", "move_type", "amount_total", "amount_residual"] })) || []
                 : [];
             const resultado = [];
             for (const f of faturas) {
@@ -1133,12 +1143,20 @@ export default async function handler(req, res) {
                     if (pays.length > 0) {
                         const p = pays[0];
                         const mv = (await execute("account.move", "read", [[mid]], { fields: ["ref"] }).catch(() => [])) || [];
-                        const ref = String((mv[0] && mv[0].ref) || "");
-                        const refBate = !!f.name && f.name !== "/" && ref.includes(f.name);
-                        // pagamento registrado nesta fatura: conciliado no mesmo instante em que foi criado
-                        const t0 = Date.parse(String(p.create_date).replace(" ", "T") + "Z");
-                        const pertoNoTempo = pas.some(pa => Math.abs(Date.parse(String(pa.create_date).replace(" ", "T") + "Z") - t0) < 30000);
-                        if (refBate || pertoNoTempo) { tipo = "pagamento"; pay = p; }
+                        const ref = String((mv[0] && mv[0].ref) || p.ref || "");
+                        // 1) crédito guardado pelo app (excedente de outra venda): sempre é crédito do cliente
+                        if (/^cr[eé]dito do cliente/i.test(ref.trim())) tipo = "credito";
+                        else {
+                            // 2) pagamento criado para ESTA fatura: o Odoo grava o número (ou a referência) da fatura no pagamento
+                            const nomes = [f.name, f.payment_reference].filter(n => n && n !== "/");
+                            const refBate = nomes.some(n => ref.includes(n));
+                            // 3) sem referência nenhuma: só vale como pagamento se está ligado apenas a esta fatura
+                            //    e foi conciliado no mesmo instante em que foi criado
+                            const t0 = Date.parse(String(p.create_date).replace(" ", "T") + "Z");
+                            const soEsta = (p.reconciled_invoice_ids || []).every(id => id === f.id) && (p.reconciled_invoice_ids || []).length > 0;
+                            const instante = pas.some(pa => Math.abs(Date.parse(String(pa.create_date).replace(" ", "T") + "Z") - t0) < 30000);
+                            if (refBate || (!ref.trim() && soEsta && instante)) { tipo = "pagamento"; pay = p; }
+                        }
                     }
                     grupos.push({ moveId: mid, tipo, pay, parciais: pas, valor });
                 }
@@ -1848,7 +1866,15 @@ export default async function handler(req, res) {
                 const d = new Date(iso);
                 return isNaN(d) ? null : d.toISOString().replace("T", " ").slice(0, 19);
             };
-            const de = toOdoo(body.date_from), ate = toOdoo(body.date_to);
+            let de, ate;
+            if (body.dia === "hoje") {
+                // "hoje" = dia do fuso da loja (TZ_OFFSET_HORAS), não o do aparelho de quem está olhando
+                const ini = new Date(Date.parse(hojeLocal() + "T00:00:00Z") - TZ_OFFSET_HORAS * 3600 * 1000);
+                de = toOdoo(ini.toISOString());
+                ate = toOdoo(new Date(ini.getTime() + 24 * 3600 * 1000).toISOString());
+            } else {
+                de = toOdoo(body.date_from); ate = toOdoo(body.date_to);
+            }
             if (!de || !ate) return res.status(400).json({ error: "Período inválido." });
             const domain = [["state", "in", ["sale", "done"]], ["date_order", ">=", de], ["date_order", "<", ate]];
             if (body.warehouse_id) domain.push(["warehouse_id", "=", parseInt(body.warehouse_id, 10)]);
@@ -1877,7 +1903,7 @@ export default async function handler(req, res) {
 
             const camposPedido = ["id", "name", "partner_id", "payment_term_id", "order_line", "state", "amount_total", "warehouse_id", "invoice_ids", "invoice_status", "date_order", "validity_date"];
             const camposLinha = ["id", "product_id", "product_uom_qty", "price_unit", "price_subtotal", "discount"];
-            const camposFatura = ["id", "name", "state", "payment_state", "amount_total", "amount_residual", "invoice_date_due"];
+            const camposFatura = ["id", "name", "move_type", "state", "payment_state", "amount_total", "amount_residual", "invoice_date_due"];
             const buscaPedido = () => execute("sale.order", "search_read", [[["id", "=", oid]]], { fields: camposPedido });
             const buscaLinhas = () => execute("sale.order.line", "search_read", [[["order_id", "=", oid], ["display_type", "=", false]]], { fields: camposLinha });
             const faturasPorIds = ids => ids.length > 0
