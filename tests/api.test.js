@@ -577,3 +577,33 @@ test("update_sale_lines: fatura com pagamento nunca é reaberta", async () => {
     assert.match(r.json.error, /já está paga/);
     assert.equal(feitas("account.move", "button_draft").length, 0);
 });
+
+test("fatura nova é lançada no diário VENDAS SEM NF (só se ainda for provisória e sem número)", async () => {
+    instalarOdoo();
+    respostas["sale.order.search_read"] = [{ id: 50, state: "sale" }];
+    respostas["stock.picking.search_read"] = [{ id: 8 }];
+    respostas["stock.move.search_read"] = [{ id: 1, product_uom_qty: 2, quantity: 2 }];
+    respostas["stock.picking.button_validate"] = true;
+    respostas["stock.picking.read"] = [{ state: "done", name: "WH/OUT/1" }];
+    let criada = 0;
+    respostas["sale.advance.payment.inv.create"] = () => { criada++; return 3; };
+    respostas["sale.order.read"] = () => criada ? [{ invoice_ids: [31] }] : [{ invoice_ids: [] }];
+    respostas["account.journal.search_read"] = [{ id: 88 }];
+    respostas["account.move.read"] = [{ id: 31, state: "draft", name: "/", journal_id: [1, "1-VENDAS COM NF"] }];
+    await chamar({ action: "save_sale_order", partner_id: 3, warehouse_id: 1, confirm: true, lines: [{ product_id: 5, qty: 2, price: 1 }], client_key: "abcdefgh-1234" });
+    assert.ok(feitas("account.move", "write").some(c => c.args[1] && c.args[1].journal_id === 88));
+    assert.equal(feitas("account.move", "action_post").length, 1);
+    // fatura que já teve número não troca de diário
+    instalarOdoo(); criada = 0;
+    respostas["sale.order.search_read"] = [{ id: 50, state: "sale" }];
+    respostas["stock.picking.search_read"] = [{ id: 8 }];
+    respostas["stock.move.search_read"] = [{ id: 1, product_uom_qty: 2, quantity: 2 }];
+    respostas["stock.picking.button_validate"] = true;
+    respostas["stock.picking.read"] = [{ state: "done", name: "WH/OUT/1" }];
+    respostas["sale.advance.payment.inv.create"] = () => { criada++; return 3; };
+    respostas["sale.order.read"] = () => criada ? [{ invoice_ids: [31] }] : [{ invoice_ids: [] }];
+    respostas["account.journal.search_read"] = [{ id: 88 }];
+    respostas["account.move.read"] = [{ id: 31, state: "draft", name: "NFe 000123", journal_id: [1, "x"] }];
+    await chamar({ action: "save_sale_order", partner_id: 3, warehouse_id: 1, confirm: true, lines: [{ product_id: 5, qty: 2, price: 1 }], client_key: "abcdefgh-1234" });
+    assert.ok(!feitas("account.move", "write").some(c => c.args[1] && c.args[1].journal_id));
+});

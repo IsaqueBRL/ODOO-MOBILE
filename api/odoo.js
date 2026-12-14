@@ -655,6 +655,22 @@ export default async function handler(req, res) {
         const CAMPOS_FATURA_ESTADO = ["id", "name", "state", "move_type", "payment_state", "amount_total", "amount_residual"];
         const faturaLancadaSemPagamento = (f) => !!f && f.state === "posted" && f.move_type === "out_invoice"
             && f.payment_state === "not_paid" && Math.abs((Number(f.amount_residual) || 0) - (Number(f.amount_total) || 0)) < 0.005;
+        // Diário das faturas de venda: "VENDAS SEM NF" (registro numérico, sem valor fiscal). Só para fatura NOVA,
+        // ainda provisória e nunca lançada (número "/"): uma fatura que já teve número fica no diário em que nasceu.
+        const definirDiarioVendasSemNF = async (invoiceId) => {
+            try {
+                const jId = await cached("diario_vendas_sem_nf", TTL_LONG, async () => {
+                    const j = await execute("account.journal", "search_read", [[["type", "=", "sale"], ["name", "=ilike", "VENDAS SEM NF"]]], { fields: ["id"], limit: 1 });
+                    return j && j[0] ? j[0].id : 0;
+                });
+                if (!jId) return;
+                const f = await execute("account.move", "read", [[Number(invoiceId)]], { fields: ["state", "name", "journal_id"] });
+                if (!f || !f[0] || f[0].state !== "draft" || (f[0].name && f[0].name !== "/")) return;
+                if (Array.isArray(f[0].journal_id) && f[0].journal_id[0] === jId) return;
+                await execute("account.move", "write", [[Number(invoiceId)], { journal_id: jId }]);
+                await applyForcedAccountToInvoice(Number(invoiceId)); // trocar o diário pode refazer a conta das linhas
+            } catch (e) { console.warn("diário VENDAS SEM NF não aplicado:", e.message); }
+        };
         // Lança de novo faturas reabertas. Devolve avisos das que não puderam ser relançadas.
         const relancarFaturas = async (ids) => {
             const avisos = [];
@@ -685,6 +701,7 @@ export default async function handler(req, res) {
         const lancarFaturaNova = async (invoiceId) => {
             const st = await execute("account.move", "read", [[Number(invoiceId)]], { fields: ["state"] });
             if (st && st[0] && st[0].state === "posted") return true;
+            await definirDiarioVendasSemNF(invoiceId);
             await execute("account.move", "action_post", [[Number(invoiceId)]]);
             return true;
         };
@@ -896,7 +913,7 @@ export default async function handler(req, res) {
             let c = await clienteDaFatura(invoice_id);
             if (!c) return res.status(404).json({ error: "Fatura não encontrada." });
             if (c.inv.state === "draft") {
-                try { await execute("account.move", "action_post", [[Number(invoice_id)]]); }
+                try { await definirDiarioVendasSemNF(invoice_id); await execute("account.move", "action_post", [[Number(invoice_id)]]); }
                 catch (e) { return res.status(400).json({ error: "Não foi possível lançar a fatura para usar o crédito: " + e.message }); }
                 c = await clienteDaFatura(invoice_id);
             }
@@ -948,6 +965,7 @@ export default async function handler(req, res) {
             if (!c) return { status: 404, error: "Fatura não encontrada." };
             if (c.inv.state === "draft") {
                 try {
+                    await definirDiarioVendasSemNF(order_id);
                     await execute("account.move", "action_post", [[Number(order_id)]]);
                 } catch (e) {
                     return { status: 400, error: "Não foi possível lançar a fatura para registrar o pagamento: " + e.message };
