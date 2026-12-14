@@ -607,3 +607,21 @@ test("fatura nova é lançada no diário VENDAS SEM NF (só se ainda for provis�
     await chamar({ action: "save_sale_order", partner_id: 3, warehouse_id: 1, confirm: true, lines: [{ product_id: 5, qty: 2, price: 1 }], client_key: "abcdefgh-1234" });
     assert.ok(!feitas("account.move", "write").some(c => c.args[1] && c.args[1].journal_id));
 });
+
+test("update_sale_lines: mudar a data do pedido muda também a data da fatura (espelhadas)", async () => {
+    instalarOdoo();
+    let estado = "posted", dataFat = "2026-12-14";
+    respostas["sale.order.read"] = [{ id: 1, state: "sale", invoice_ids: [31], validity_date: false, warehouse_id: [1, "LOJA"], date_order: "2026-11-24 19:12:00" }];
+    respostas["sale.order.line.search_read"] = [{ id: 11, product_uom_qty: 2, discount: 0, price_unit: 1, qty_delivered: 2, qty_invoiced: 2, product_id: [5, "BALA"] }];
+    const fat = () => ({ id: 31, name: "NFe 31", state: estado, move_type: "out_invoice", payment_state: "not_paid", amount_total: 2, amount_residual: 2, invoice_date: dataFat, invoice_date_due: false });
+    respostas["account.move.search_read"] = (args) => JSON.stringify(args[0]).includes("in_payment") ? [] : [fat()];
+    respostas["account.move.read"] = () => [fat()];
+    respostas["account.move.button_draft"] = () => { estado = "draft"; return true; };
+    respostas["account.move.action_post"] = () => { estado = "posted"; return true; };
+    respostas["account.move.write"] = (args) => { assert.equal(estado, "draft"); if (args[1].invoice_date) dataFat = args[1].invoice_date; return true; };
+    const r = await chamar({ action: "update_sale_lines", order_id: 1, date_order: "2026-11-24T16:00:00.000Z", lines: [{ id: 11, product_id: 5, qty: 2, price: 1, discount: 0 }], removed_line_ids: [] });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    assert.equal(dataFat, "2026-11-24");          // 19:12 UTC = 15:12 em Manaus, mesmo dia
+    assert.equal(estado, "posted");
+    assert.equal(feitas("account.move", "button_draft").length, 1);
+});

@@ -657,6 +657,26 @@ export default async function handler(req, res) {
         const CAMPOS_FATURA_ESTADO = ["id", "name", "state", "move_type", "payment_state", "amount_total", "amount_residual"];
         const faturaLancadaSemPagamento = (f) => !!f && f.state === "posted" && f.move_type === "out_invoice"
             && f.payment_state === "not_paid" && Math.abs((Number(f.amount_residual) || 0) - (Number(f.amount_total) || 0)) < 0.005;
+        // "Data da fatura" = data do pedido (no fuso da loja), sempre. Fatura Provisória, ou lançada sem pagamento
+        // (reaberta por baixo dos panos), tem a data trocada; fatura com pagamento só gera um aviso.
+        const sincronizarDataDaFatura = async (orderId) => {
+            const avisos = [];
+            const ped = await execute("sale.order", "read", [[Number(orderId)]], { fields: ["date_order", "invoice_ids"] });
+            const o = ped && ped[0];
+            if (!o || !o.date_order || !(o.invoice_ids || []).length) return avisos;
+            const t = new Date(String(o.date_order).replace(" ", "T") + "Z").getTime();
+            if (isNaN(t)) return avisos;
+            const dia = new Date(t + TZ_OFFSET_HORAS * 3600 * 1000).toISOString().slice(0, 10);
+            const faturas = (await execute("account.move", "search_read", [[["id", "in", o.invoice_ids], ["state", "!=", "cancel"]]], { fields: [...CAMPOS_FATURA_ESTADO, "invoice_date"] })) || [];
+            for (const f of faturas) {
+                if (f.invoice_date === dia) continue;
+                const gravar = () => execute("account.move", "write", [[f.id], { invoice_date: dia }]);
+                if (f.state === "draft") await gravar();
+                else if (faturaLancadaSemPagamento(f)) await comFaturaReaberta(f.id, gravar);
+                else avisos.push("A fatura " + f.name + " já tem pagamento e mantém a data " + (f.invoice_date || "") + ".");
+            }
+            return avisos;
+        };
         // Diário das faturas de venda: "VENDAS SEM NF" (registro numérico, sem valor fiscal). Só para fatura NOVA,
         // ainda provisória e nunca lançada (número "/"): uma fatura que já teve número fica no diário em que nasceu.
         const definirDiarioVendasSemNF = async (invoiceId) => {
@@ -751,9 +771,8 @@ export default async function handler(req, res) {
                     }
                     for (const nid of novos) {
                         await applyForcedAccountToInvoice(nid);
-                        const dados = { invoice_date: hoje };
-                        if (dueDate) dados.invoice_date_due = dueDate;
-                        await execute("account.move", "write", [[nid], dados]);
+                        if (dueDate) await execute("account.move", "write", [[nid], { invoice_date_due: dueDate }]);
+                        await sincronizarDataDaFatura(oid).catch(() => {});   // data da fatura = data do pedido
                         try { await lancarFaturaNova(nid); }
                         catch (e) { avisos.push("Fatura gerada, mas não foi possível lançá-la (ela segue Provisória): " + e.message); }
                     }
@@ -1547,15 +1566,13 @@ export default async function handler(req, res) {
                         invoiceId = invoiceIds[0];
                         await applyForcedAccountToInvoice(invoiceId);
 
-                        // A data da fatura é sempre o dia da operação (hoje), independente da data da venda
-                        const hoje = /^\d{4}-\d{2}-\d{2}$/.test(String(invoice_date || "")) ? invoice_date : hojeLocal();
+                        // A data da fatura é sempre a data do pedido (as duas ficam espelhadas)
                         // A fatura já é LANÇADA aqui (e, para ajustes, o servidor a reabre e relança sozinho)
                         try {
-                            const dadosFatura = { invoice_date: hoje };
-                            if (due_date) dadosFatura.invoice_date_due = due_date;
                             const fAtual = ((await execute("account.move", "read", [[invoiceId]], { fields: CAMPOS_FATURA_ESTADO })) || [])[0];
-                            if (fAtual && fAtual.state === "draft") await execute("account.move", "write", [[invoiceId], dadosFatura]);
+                            if (fAtual && fAtual.state === "draft") { if (due_date) await execute("account.move", "write", [[invoiceId], { invoice_date_due: due_date }]); }
                             else if (due_date) await aplicarVencimentoNaFatura(invoiceId, due_date);
+                            (await sincronizarDataDaFatura(orderId)).forEach(a => warnings.push(a));
                         } catch (e) {
                             warnings.push("Fatura criada, mas não foi possível definir a data e o vencimento: " + e.message);
                         }
@@ -1711,6 +1728,12 @@ export default async function handler(req, res) {
                         }
                     }
                 }
+            }
+
+            // A data da fatura acompanha a data do pedido (mudou a data, ou a fatura nova/refeita ainda não está igual)
+            if ((dateOrder || cmds.length > 0 || reparo) && restante() > 8000) {
+                try { (await sincronizarDataDaFatura(oid)).forEach(a => warnings.push(a)); }
+                catch (e) { warnings.push("Venda alterada, mas não foi possível acertar a data da fatura: " + e.message); }
             }
 
             // O vencimento vai para a(s) fatura(s) do pedido que não estejam canceladas
