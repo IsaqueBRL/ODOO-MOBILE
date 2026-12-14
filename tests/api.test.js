@@ -526,3 +526,54 @@ test("estorno: a busca de faturas exclui notas de crédito (out_invoice apenas)"
     const dom = feitas("account.move", "search_read")[0].args[0];
     assert.ok(dom.some(t => t[0] === "move_type" && t[2] === "out_invoice"));
 });
+
+test("save_sale_order: a fatura já nasce LANÇADA na confirmação", async () => {
+    instalarOdoo();
+    respostas["sale.order.search_read"] = [{ id: 50, state: "sale" }];
+    respostas["stock.picking.search_read"] = [{ id: 8 }];
+    respostas["stock.move.search_read"] = [{ id: 1, product_uom_qty: 2, quantity: 2 }];
+    respostas["stock.picking.button_validate"] = true;
+    respostas["stock.picking.read"] = [{ state: "done", name: "WH/OUT/1" }];
+    let criada = 0;
+    respostas["sale.advance.payment.inv.create"] = () => { criada++; return 3; };
+    respostas["sale.order.read"] = () => criada ? [{ invoice_ids: [31] }] : [{ invoice_ids: [] }];
+    respostas["account.move.read"] = [{ id: 31, state: "draft" }];
+    const r = await chamar({ action: "save_sale_order", partner_id: 3, warehouse_id: 1, confirm: true, lines: [{ product_id: 5, qty: 2, price: 1 }], client_key: "abcdefgh-1234" });
+    assert.equal(r.status, 200);
+    assert.equal(feitas("account.move", "action_post").length, 1);
+    assert.equal(r.json.invoice_posted, true);
+});
+
+test("update_sale_lines: fatura lançada e sem pagamento é reaberta, ajustada NO LUGAR e relançada", async () => {
+    instalarOdoo();
+    let estado = "posted", qtd = 3;
+    respostas["sale.order.write"] = (args) => { if (args[1] && args[1].order_line) qtd = 2; return true; };
+    respostas["sale.order.read"] = [{ id: 1, state: "sale", invoice_ids: [31], validity_date: false, warehouse_id: [1, "LOJA"] }];
+    respostas["sale.order.line.search_read"] = () => [{ id: 11, product_uom_qty: qtd, discount: 0, price_unit: 1, qty_delivered: 2, qty_invoiced: 2, product_id: [5, "BALA"], name: "BALA" }];
+    respostas["account.move.search_read"] = (args) => JSON.stringify(args[0]).includes("in_payment") ? [] : [{ id: 31, name: "NFe 31", state: estado, move_type: "out_invoice", payment_state: "not_paid", amount_total: 3, amount_residual: 3 }];
+    respostas["account.move.read"] = () => [{ id: 31, name: "NFe 31", state: estado, move_type: "out_invoice", payment_state: "not_paid", amount_total: 3, amount_residual: 3, invoice_date_due: false }];
+    respostas["account.move.button_draft"] = () => { estado = "draft"; return true; };
+    respostas["account.move.action_post"] = () => { estado = "posted"; return true; };
+    respostas["account.move.write"] = () => { assert.equal(estado, "draft", "escreveu em fatura lançada"); return true; };
+    respostas["account.move.line.search_read"] = [{ id: 71, sale_line_ids: [11], quantity: 3, price_unit: 1, discount: 0 }];
+    const r = await chamar({ action: "update_sale_lines", order_id: 1, lines: [{ id: 11, product_id: 5, qty: 2, price: 1, discount: 0 }], removed_line_ids: [] });
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    assert.equal(feitas("account.move", "button_draft").length, 1);
+    assert.equal(feitas("account.move", "action_post").length, 1);
+    assert.equal(feitas("account.move", "unlink").length, 0);               // a mesma fatura: não apaga nem cancela
+    assert.equal(feitas("account.move", "button_cancel").length, 0);
+    const wl = feitas("account.move", "write").find(c => c.args[1] && c.args[1].invoice_line_ids);
+    assert.deepEqual(wl.args[1].invoice_line_ids, [[1, 71, { quantity: 2 }]]);
+    assert.equal(estado, "posted");
+});
+
+test("update_sale_lines: fatura com pagamento nunca é reaberta", async () => {
+    instalarOdoo();
+    respostas["sale.order.read"] = [{ id: 1, state: "sale", invoice_ids: [31], validity_date: false, warehouse_id: [1, "LOJA"] }];
+    respostas["sale.order.line.search_read"] = [{ id: 11, product_uom_qty: 2, discount: 0, price_unit: 1, qty_delivered: 2, qty_invoiced: 2, product_id: [5, "BALA"] }];
+    respostas["account.move.search_read"] = [{ id: 31, name: "NFe 31", state: "posted", move_type: "out_invoice", payment_state: "partial", amount_total: 3, amount_residual: 1 }];
+    const r = await chamar({ action: "update_sale_lines", order_id: 1, lines: [{ id: 11, product_id: 5, qty: 2, price: 1, discount: 0 }], removed_line_ids: [] });
+    assert.equal(r.status, 400);
+    assert.match(r.json.error, /já está paga/);
+    assert.equal(feitas("account.move", "button_draft").length, 0);
+});
