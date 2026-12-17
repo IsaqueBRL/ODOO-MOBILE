@@ -231,7 +231,7 @@ function escolherLocal(id) {
 }
 
 /* ============ Navegação ============ */
-const TITULOS = { home: '', estoque: 'Estoque', vendas: 'Vendas', novaVenda: 'Nova venda', transfer: 'Transferências' };
+const TITULOS = { home: '', estoque: 'Estoque', vendas: 'Vendas', novaVenda: 'Nova venda', transfer: 'Transferências', contagem: 'Ajuste geral', contagemRev: 'Última verificação' };
 let pilha = ['home'];
 
 function ir(tela) {
@@ -277,6 +277,7 @@ function sincronizarHistorico() {
     }
 }
 function aplicarVoltar() {
+    if (pilha[pilha.length - 1] === 'contagem') liberarContagem();   // saiu da contagem: libera as vendas do local
     if (pilha.length > 1) pilha.pop();
     histTam = pilha.length - 1;
     const tela = pilha[pilha.length - 1];
@@ -293,6 +294,7 @@ function telaSuja() {
     const t = pilha[pilha.length - 1];
     if (t === 'novaVenda' && venda) return venda.editId ? (!venda.travada && !venda.leitura && assinaturaVenda() !== venda.sigOrig) : (venda.linhas.length > 0 || !!venda.partner);
     if (t === 'transfer') return trf.linhas.some(l => l.pid);
+    if (t === 'contagem') return Object.values(ct.vals).some(v => String(v).trim() !== '');
     return false;
 }
 window.addEventListener('popstate', async () => {
@@ -307,7 +309,10 @@ window.addEventListener('popstate', async () => {
     if (pilha.length <= 1) return;
     if (telaSuja()) {
         repor();    // desfaz o "voltar" enquanto pergunta
-        const sair = await confirmar({ icone: '⚠️', titulo: 'Sair sem salvar?', msg: 'Há alterações que ainda não foram salvas e serão perdidas.', ok: 'Sair', cancelar: 'Ficar', perigo: true });
+        const naContagem = pilha[pilha.length - 1] === 'contagem';
+        const sair = await confirmar({ icone: '⚠️', titulo: naContagem ? 'Sair da contagem?' : 'Sair sem salvar?',
+            msg: naContagem ? 'O que você digitou fica guardado neste aparelho, mas nada foi lançado no estoque e as vendas deste local serão liberadas.' : 'Há alterações que ainda não foram salvas e serão perdidas.',
+            ok: 'Sair', cancelar: 'Ficar', perigo: true });
         if (!sair) return;
         navIgnorar = true;
         history.back();
@@ -425,6 +430,160 @@ async function salvarAjuste() {
     } else {
         toast(d.error || 'Erro ao ajustar o estoque.', 'err');
     }
+}
+
+
+/* ============ Ajuste geral de estoque (contagem) ============ */
+// Todos os produtos com um campo "quantidade contada". Campo vazio = 0 (o que não foi visto no físico é zerado).
+// Enquanto a contagem está aberta, o local fica bloqueado para vendas (30 min, renovados pela tela aberta).
+let ct = { loc: null, produtos: [], vals: {}, token: '', timer: null, salvarT: null, revisao: [] };
+const chaveRascunhoContagem = () => 'deuris_contagem_' + (ct.loc || 0);
+
+async function abrirContagem() {
+    exigirLocal(async () => {
+        if (!(await garantirLocalDeEstoque())) return toast('Não foi possível identificar o local de estoque.', 'err');
+        const locId = meuLocal.loc.id;
+        const ini = await api('start_stock_count', { location_id: locId });
+        if (!ini.success) return toast(ini.error || 'Não foi possível iniciar a contagem.', 'err');
+        const d = await api('get_count_products', { location_id: locId });
+        if (!d.products) { await api('cancel_stock_count', { location_id: locId, token: ini.token }); return toast(d.error || 'Erro ao carregar os produtos.', 'err'); }
+        let rascunho = {};
+        try { rascunho = JSON.parse(localStorage.getItem('deuris_contagem_' + locId) || '{}') || {}; } catch (e) {}
+        clearInterval(ct.timer);
+        ct = { loc: locId, produtos: d.products, vals: {}, token: ini.token, timer: null, salvarT: null, revisao: [] };
+        d.products.forEach(p => { if (rascunho[p.id] !== undefined && String(rascunho[p.id]).trim() !== '') ct.vals[p.id] = String(rascunho[p.id]); });
+        $('ctBusca').value = '';
+        renderContagem();
+        ct.timer = setInterval(renovarContagem, 5 * 60 * 1000);   // mantém o bloqueio enquanto a tela está aberta
+        abrir('contagem');
+    });
+}
+async function renovarContagem() {
+    if (!ct.token) return;
+    const d = await api('start_stock_count', { location_id: ct.loc, token: ct.token });
+    if (!d.success && !d.offline) toast('Atenção: ' + (d.error || 'não foi possível manter a contagem aberta.'), 'err');
+}
+function liberarContagem() {
+    clearInterval(ct.timer);
+    const tk = ct.token, loc = ct.loc;
+    ct.token = '';
+    if (tk) api('cancel_stock_count', { location_id: loc, token: tk });
+}
+function renderContagem() {
+    $('ctLista').innerHTML = ct.produtos.map(p => {
+        const v = ct.vals[p.id] !== undefined ? ct.vals[p.id] : '';
+        return `<div class="ct-row${v !== '' ? ' pre' : ''}" id="ctr${p.id}" data-n="${esc((p.display_name || '').toLowerCase())}">
+            <div class="d">${esc(p.display_name)}</div>
+            <input type="text" inputmode="decimal" autocomplete="off" value="${esc(v)}" oninput="ctDigitou(${p.id}, this)" onkeydown="ctTecla(event, ${p.id})" aria-label="Quantidade contada">
+        </div>`;
+    }).join('');
+    atualizarStatusContagem();
+}
+function atualizarStatusContagem() {
+    const n = Object.values(ct.vals).filter(v => String(v).trim() !== '').length;
+    $('ctStatus').textContent = n + ' de ' + ct.produtos.length + ' produto(s) preenchido(s)';
+}
+function ctDigitou(id, el) {
+    const v = el.value;
+    if (v.trim() === '') delete ct.vals[id]; else ct.vals[id] = v;
+    const row = $('ctr' + id);
+    row.classList.toggle('pre', v.trim() !== '');
+    row.classList.remove('ruim');
+    atualizarStatusContagem();
+    clearTimeout(ct.salvarT);
+    ct.salvarT = setTimeout(() => { try { localStorage.setItem(chaveRascunhoContagem(), JSON.stringify(ct.vals)); } catch (e) {} }, 400);
+}
+function ctTecla(ev, id) {
+    if (ev.key !== 'Enter') return;
+    ev.preventDefault();
+    let r = $('ctr' + id).nextElementSibling;
+    while (r && r.style.display === 'none') r = r.nextElementSibling;
+    if (r) r.querySelector('input').focus(); else ev.target.blur();
+}
+function filtrarContagem() {
+    const q = $('ctBusca').value.trim().toLowerCase();
+    document.querySelectorAll('#ctLista .ct-row').forEach(r => { r.style.display = (!q || r.dataset.n.includes(q)) ? '' : 'none'; });
+}
+
+// Quantidade final de cada produto (vazio = 0). `ruim` = primeiro campo com valor inválido.
+function itensDaContagem() {
+    const itens = [];
+    let ruim = null;
+    ct.produtos.forEach(p => {
+        const v = ct.vals[p.id];
+        if (v === undefined || String(v).trim() === '') { itens.push({ id: p.id, nome: p.display_name, qtd: 0, vazio: true }); return; }
+        const n = parseBRouNaN(v);
+        if (isNaN(n) || n < 0) { if (!ruim) ruim = p.id; return; }
+        itens.push({ id: p.id, nome: p.display_name, qtd: n, vazio: false });
+    });
+    return { itens, ruim };
+}
+function revisarContagem() {
+    const { itens, ruim } = itensDaContagem();
+    if (ruim) {
+        const row = $('ctr' + ruim);
+        $('ctBusca').value = ''; filtrarContagem();
+        row.classList.add('ruim'); row.scrollIntoView({ block: 'center' }); row.querySelector('input').focus();
+        return toast('Quantidade inválida: use só números (0 ou mais).', 'err');
+    }
+    if (!itens.some(i => !i.vazio)) return toast('Preencha a quantidade de ao menos um produto.', 'err');
+    itens.sort((a, b) => (b.qtd - a.qtd) || a.nome.localeCompare(b.nome, 'pt-BR'));
+    const zerados = itens.filter(i => i.qtd === 0).length;
+    $('crAviso').className = 'ct-aviso' + (zerados ? '' : ' ok');
+    $('crAviso').innerHTML = zerados
+        ? `<b>Os itens em vermelho serão ZERADOS</b> (${zerados} de ${itens.length}). Os verdes ficam com a quantidade informada.`
+        : `Todos os ${itens.length} itens ficam com a quantidade informada.`;
+    $('crFalhas').innerHTML = '';
+    $('crLista').innerHTML = itens.map(i => `<div class="cr-row ${i.qtd > 0 ? 'verde' : 'vermelho'}"><div class="d">${esc(i.nome)}</div><b>${fmtQtd(i.qtd)}</b></div>`).join('');
+    ct.revisao = itens;
+    abrir('contagemRev');
+}
+async function lancarContagem() {
+    const itens = ct.revisao || [];
+    if (!itens.length || !ct.token) return toast('A contagem expirou. Volte e abra o Ajuste geral de novo.', 'err');
+    const btn = $('crOk'), btnV = $('crVoltar');
+    btn.disabled = btnV.disabled = true;
+    let pendentes = itens.map(i => ({ product_id: i.id, quantity: i.qtd }));
+    const falhas = [];
+    let feitos = 0, erroGeral = false;
+    const total = pendentes.length;
+    try {
+        while (pendentes.length) {
+            btn.textContent = 'Lançando ' + feitos + '/' + total + '...';
+            const lote = pendentes.slice(0, 25);
+            const d = await api('apply_stock_count', { location_id: ct.loc, token: ct.token, items: lote });
+            if (!d.success) { erroGeral = true; toast(d.error || 'Erro ao lançar o ajuste.', 'err'); break; }
+            feitos += d.feitos.length;
+            (d.falhas || []).forEach(f => falhas.push(f));
+            const resolvidos = new Set([...(d.feitos || []), ...(d.falhas || []).map(f => f.product_id)]);
+            pendentes = pendentes.filter(p => !resolvidos.has(p.product_id));
+            if (resolvidos.size === 0) break;       // nada andou: evita laço infinito
+        }
+    } finally {
+        btn.disabled = btnV.disabled = false;
+        btn.textContent = 'Confirmar e lançar';
+    }
+    const faltam = falhas.length + pendentes.length;
+    if (!erroGeral && faltam === 0) {
+        try { localStorage.removeItem(chaveRascunhoContagem()); } catch (e) {}
+        liberarContagem();
+        ct.vals = {};
+        prodCache = {};
+        toast('Estoque ajustado!', 'ok');
+        pilha = pilha.slice(0, pilha.indexOf('estoque') + 1);   // volta direto para a lista de estoque
+        histTam = pilha.length - 1;
+        ir('estoque');
+        sincronizarHistorico();
+        buscarEstoque();
+        return;
+    }
+    const nomes = {};
+    ct.produtos.forEach(p => { nomes[p.id] = p.display_name; });
+    const falhasPorId = new Set(falhas.map(f => f.product_id));
+    $('crFalhas').innerHTML = `<div class="ct-aviso"><b>${faltam} produto(s) não foram ajustados.</b> Toque em "Confirmar e lançar" para tentar de novo (os que já foram ajustados não mudam).`
+        + (falhas.length ? '<br>' + falhas.map(f => `• ${esc(nomes[f.product_id] || f.product_id)}: ${esc(f.error)}`).join('<br>') : '')
+        + (pendentes.some(p => !falhasPorId.has(p.product_id)) ? '<br>Alguns não chegaram a ser enviados.' : '') + '</div>';
+    window.scrollTo(0, 0);
 }
 
 /* ---- adicionar item que ainda não está no estoque ---- */

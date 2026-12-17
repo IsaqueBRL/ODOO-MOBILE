@@ -330,3 +330,23 @@ header.bar.is-home {
 #offBox h2 { font-size: 21px; color: var(--primary); margin-bottom: 8px; }
 #offBox p { font-size: 15px; line-height: 1.5; color: #555; }
 #offStatus { margin-top: 14px; font-size: 13px; color: var(--muted); min-height: 18px; }
+
+/* ---- Ajuste geral de estoque ---- */
+.est-acoes { display: flex; gap: 10px; }
+.est-acoes .btn-add { flex: 1; width: auto; }
+.ct-row, .cr-row { display: grid; grid-template-columns: 1fr 96px; gap: 12px; align-items: center; padding: 8px 14px 8px 18px; border-bottom: 1px solid var(--border); }
+.ct-row .d, .cr-row .d { font-weight: 700; font-size: 14px; line-height: 1.25; }
+.ct-row input { width: 96px; text-align: center; font-size: 17px; font-weight: 700; padding: 10px 6px; margin: 0; }
+.ct-row.pre { background: #e3f5e8; }
+.ct-row.pre input { border-color: #3e9c5c; background: #f4fff7; }
+.ct-row.ruim input { border-color: #c0392b; background: #fdecea; }
+.ct-barra { position: sticky; bottom: 0; display: flex; gap: 10px; padding: 12px 0 14px; background: linear-gradient(to top, #f4f4f8 70%, transparent); margin-top: 10px; }
+.ct-barra .btn { flex: 1; margin: 0; }
+.cr-row { grid-template-columns: 1fr auto; }
+.cr-row b { font-size: 18px; }
+.cr-row.verde { background: #e3f5e8; }
+.cr-row.verde b { color: #1f7a3d; }
+.cr-row.vermelho { background: #fdecea; }
+.cr-row.vermelho b { color: #b3261e; }
+.ct-aviso { background: #fdecea; border: 1px solid #e5a29b; color: #8c1d18; border-radius: 12px; padding: 12px 14px; font-size: 14px; line-height: 1.35; margin-bottom: 10px; }
+.ct-aviso.ok { background: #e3f5e8; border-color: #9fd2af; color: #1f5f34; }

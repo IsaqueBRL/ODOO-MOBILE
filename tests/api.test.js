@@ -625,3 +625,63 @@ test("update_sale_lines: mudar a data do pedido muda também a data da fatura (e
     assert.equal(estado, "posted");
     assert.equal(feitas("account.move", "button_draft").length, 1);
 });
+
+function instalarParametros() {
+    const guardado = {};
+    respostas["ir.config_parameter.get_param"] = (args) => guardado[args[0]] || false;
+    respostas["ir.config_parameter.set_param"] = (args) => { guardado[args[0]] = args[1]; return true; };
+    respostas["stock.warehouse.search_read"] = [{ id: 1, name: "CASA", code: "CASA", lot_stock_id: [20, "CASA/Stock"], view_location_id: [19, "CASA"] }];
+    return guardado;
+}
+
+test("contagem geral: bloqueia vendas do local, só quem iniciou aplica, e libera ao cancelar", async () => {
+    instalarOdoo();
+    instalarParametros();
+    // inicia
+    const a = await chamar({ action: "start_stock_count", location_id: 20 });
+    assert.equal(a.status, 200);
+    assert.ok(a.json.token);
+    // outra pessoa tenta iniciar: recusado
+    const b = await chamar({ action: "start_stock_count", location_id: 20 });
+    assert.equal(b.status, 409);
+    // renovar com o mesmo token funciona
+    assert.equal((await chamar({ action: "start_stock_count", location_id: 20, token: a.json.token })).status, 200);
+    // venda confirmada no local é bloqueada com a mensagem pedida
+    respostas["res.partner.read"] = [{ id: 3, name: "C" }];
+    const v = await chamar({ action: "save_sale_order", partner_id: 3, warehouse_id: 1, confirm: true, lines: [{ product_id: 5, qty: 1, price: 1 }], client_key: "abcdefgh-9999" });
+    assert.equal(v.status, 409);
+    assert.match(v.json.error, /sendo ajustado/);
+    // ajuste avulso também fica bloqueado
+    assert.equal((await chamar({ action: "adjust_stock", product_id: 5, location_id: 20, quantity: 1 })).status, 409);
+    // aplicar sem o token certo é recusado
+    assert.equal((await chamar({ action: "apply_stock_count", location_id: 20, token: "errado", items: [{ product_id: 5, quantity: 1 }] })).status, 409);
+    // cancelar com token errado não libera; com o certo libera
+    await chamar({ action: "cancel_stock_count", location_id: 20, token: "errado" });
+    assert.equal((await chamar({ action: "start_stock_count", location_id: 20 })).status, 409);
+    await chamar({ action: "cancel_stock_count", location_id: 20, token: a.json.token });
+    assert.equal((await chamar({ action: "start_stock_count", location_id: 20 })).status, 200);
+});
+
+test("contagem geral: contagem vencida (30 min) libera sozinha", async () => {
+    instalarOdoo();
+    const guardado = instalarParametros();
+    guardado["deuris.contagem_estoque.20"] = JSON.stringify({ token: "velho", inicio: Date.now() - 3600000, ate: Date.now() - 1000 });
+    const r = await chamar({ action: "start_stock_count", location_id: 20 });
+    assert.equal(r.status, 200);
+    assert.notEqual(r.json.token, "velho");
+});
+
+test("contagem geral: aplica as quantidades (inclusive 0) e devolve feitos/falhas", async () => {
+    instalarOdoo();
+    instalarParametros();
+    const a = await chamar({ action: "start_stock_count", location_id: 20 });
+    respostas["product.product.read"] = [{ is_storable: true }];
+    let qtdQuant = 4;
+    respostas["stock.quant.search_read"] = () => [{ id: 90, quantity: qtdQuant }];
+    respostas["stock.quant.write"] = (args) => { qtdQuant = args[1].inventory_quantity; return true; };
+    const r = await chamar({ action: "apply_stock_count", location_id: 20, token: a.json.token, items: [{ product_id: 5, quantity: 0 }, { product_id: 6, quantity: -3 }] });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.json.falhas.map(f => f.product_id), [6]);      // negativo é recusado
+    const w = feitas("stock.quant", "write").find(c => c.args[1].inventory_quantity === 0);
+    assert.ok(w, "o produto não preenchido/zero foi ajustado para 0");
+});

@@ -71,11 +71,42 @@
 <!-- ESTOQUE -->
 <section class="screen" id="estoque">
     <input type="text" id="estBusca" placeholder="Nome do produto..." oninput="debounce('est', buscarEstoque)">
-    <button type="button" class="btn-add btn-sm" onclick="abrirAdicionarEstoque()">Itens zerados</button>
+    <div class="est-acoes">
+        <button type="button" class="btn-add btn-sm" onclick="abrirAdicionarEstoque()">Itens zerados</button>
+        <button type="button" class="btn-add btn-sm" onclick="abrirContagem()">Ajuste geral</button>
+    </div>
     <div id="estStatus" class="status"></div>
     <div class="tabela" id="estTabela" style="display:none">
         <div class="tab-head"><span>Descrição</span><button type="button" id="estOrdem" onclick="alternarOrdemEstoque()">Quantidade <i>⇅</i></button></div>
         <div id="estLista"></div>
+    </div>
+</section>
+
+<!-- AJUSTE GERAL (contagem de estoque) -->
+<section class="screen" id="contagem">
+    <input type="text" id="ctBusca" placeholder="Nome do produto..." oninput="filtrarContagem()" autocomplete="off">
+    <div id="ctStatus" class="status"></div>
+    <div class="tabela">
+        <div class="tab-head"><span>Produto</span><span>Quantidade</span></div>
+        <div id="ctLista"></div>
+    </div>
+    <div class="ct-barra">
+        <button type="button" class="btn grey" onclick="voltar()">Cancelar</button>
+        <button type="button" class="btn" onclick="revisarContagem()">Revisar e lançar</button>
+    </div>
+</section>
+
+<!-- AJUSTE GERAL: última verificação -->
+<section class="screen" id="contagemRev">
+    <div class="ct-aviso" id="crAviso"></div>
+    <div id="crFalhas"></div>
+    <div class="tabela">
+        <div class="tab-head"><span>Produto</span><span>Nova quantidade</span></div>
+        <div id="crLista"></div>
+    </div>
+    <div class="ct-barra">
+        <button type="button" class="btn grey" id="crVoltar" onclick="voltar()">Voltar</button>
+        <button type="button" class="btn" id="crOk" onclick="lancarContagem()">Confirmar e lançar</button>
     </div>
 </section>
 

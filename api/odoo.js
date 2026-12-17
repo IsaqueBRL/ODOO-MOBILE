@@ -114,6 +114,66 @@ const lookups = {
     internalPickingTypes: () => cached("picking_types_internal", TTL_LONG, () => execute("stock.picking.type", "search_read", [[["code", "=", "internal"]]], { fields: ["id", "name", "default_location_src_id", "default_location_dest_id"] }))
 };
 
+// ---- Contagem geral de estoque: bloqueio de vendas do local enquanto alguém conta ----
+const CONTAGEM_TTL_MS = 30 * 60 * 1000;
+const MSG_ESTOQUE_EM_CONTAGEM = "O estoque deste local está sendo ajustado agora. Tente novamente em alguns minutos.";
+const chaveContagem = (locId) => "deuris.contagem_estoque." + Number(locId);
+const horaLocal = (ms) => new Date(Number(ms) + TZ_OFFSET_HORAS * 3600 * 1000).toISOString().slice(11, 16);
+async function lerContagem(locId) {
+    try {
+        const t = await execute("ir.config_parameter", "get_param", [chaveContagem(locId)]);
+        if (!t) return null;
+        const c = JSON.parse(String(t));
+        return c && c.ate > Date.now() ? c : null;     // vencida = liberada
+    } catch (e) { return null; }
+}
+async function gravarContagem(locId, c) {
+    await execute("ir.config_parameter", "set_param", [chaveContagem(locId), c ? JSON.stringify(c) : ""]);
+}
+// Devolve a mensagem de bloqueio se o ESTOQUE do armazém estiver em contagem (senão null). Nunca derruba a venda por falha de leitura.
+async function estoqueEmContagem(warehouseId) {
+    try {
+        const whs = await lookups.warehouses();
+        const w = (whs || []).find(x => x.id === Number(warehouseId));
+        if (!w || !Array.isArray(w.lot_stock_id)) return null;
+        return (await lerContagem(w.lot_stock_id[0])) ? MSG_ESTOQUE_EM_CONTAGEM : null;
+    } catch (e) { return null; }
+}
+async function ajustarEstoqueDoProduto(productId, locationId, quantity) {
+    const qtdInformada = quantity !== null && quantity !== undefined && typeof quantity !== "boolean" && String(quantity).trim() !== "";
+    const newQty = qtdInformada ? Number(quantity) : NaN;
+    if (!productId || !locationId) return { status: 400, error: "Produto e local são obrigatórios." };
+    if (!isFinite(newQty) || newQty < 0) return { status: 400, error: "Informe uma quantidade válida (0 ou mais)." };
+    try {
+        const p = await execute("product.product", "read", [[productId]], { fields: ["is_storable"] });
+        if (p && p[0] && p[0].is_storable === false) return { status: 400, error: "Este produto não rastreia inventário. No Odoo, ative \"Rastrear inventário\" nele e tente de novo." };
+    } catch (e) { /* versão do Odoo sem esse campo: segue */ }
+    const ctx = { inventory_mode: true, inventory_name: "Ajuste pelo app mobile" };
+    const somaAtual = async () => {
+        const qs = await execute("stock.quant", "search_read", [[["product_id", "=", productId], ["location_id", "child_of", locationId], ["location_id.usage", "=", "internal"]]], { fields: ["quantity"] });
+        return (qs || []).reduce((s, q) => s + q.quantity, 0);
+    };
+    const atual = await somaAtual();
+    const delta = newQty - atual;
+    if (Math.abs(delta) < 1e-9) return { quantity: atual };
+    const exact = await execute("stock.quant", "search_read", [[["product_id", "=", productId], ["location_id", "=", locationId]]], { fields: ["id", "quantity"], limit: 1 });
+    const base = exact && exact[0] ? exact[0].quantity : 0;
+    const target = base + delta;
+    if (target < -1e-9) return { status: 400, error: "Parte desse estoque está em sublocais e não dá para reduzir até essa quantidade por aqui. Ajuste direto no Odoo." };
+    let qid;
+    if (exact && exact[0]) {
+        qid = exact[0].id;
+        await execute("stock.quant", "write", [[qid], { inventory_quantity: target }], { context: ctx });
+    } else {
+        qid = await execute("stock.quant", "create", [{ product_id: productId, location_id: locationId, inventory_quantity: target }], { context: ctx });
+    }
+    await execute("stock.quant", "action_apply_inventory", [[qid]], { context: ctx });
+    const depois = await somaAtual();
+    if (Math.abs(depois - newQty) > 1e-6) return { status: 500, error: "O Odoo não aplicou o ajuste (o produto pode usar lote/série). Confira no Odoo." };
+    return { quantity: depois };
+}
+
+
 // Saldo físico por produto num local (e sublocais internos). O Odoo soma no servidor (read_group),
 // em vez de trazer até 10 mil linhas de estoque; se o read_group falhar, usa a leitura direta.
 async function saldoPorProduto(locId, produtoIds = null) {
@@ -1445,6 +1505,8 @@ export default async function handler(req, res) {
             if (date_order) { const dt = new Date(date_order); if (!isNaN(dt)) dateOrder = dt.toISOString().slice(0, 19).replace("T", " "); }
 
             if (!partner_id) return res.status(400).json({ error: "Selecione um cliente para o pedido." });
+            // contagem geral de estoque em andamento: não lança venda (orçamento sem confirmar pode)
+            if (confirm) { const bloq = await estoqueEmContagem(warehouse_id); if (bloq) return res.status(409).json({ error: bloq, estoque_em_contagem: true }); }
             const validLines = (lines || []).filter(l => l.product_id);
             if (validLines.length === 0) return res.status(400).json({ error: "Adicione ao menos um produto ao pedido." });
             const linhaRuim = validLines.find(l => !(Number(l.qty) > 0) || !(Number(l.price) >= 0) || !Number.isFinite(Number(l.price)));
@@ -1636,6 +1698,10 @@ export default async function handler(req, res) {
                 execute("sale.order.line", "search_read", [[["order_id", "=", oid], ["display_type", "=", false]]], { fields: ["id", "product_uom_qty", "discount"] })
             ]);
             const ped = pedidos && pedidos[0];
+            if (ped && Array.isArray(ped.warehouse_id)) {
+                const bloq = await estoqueEmContagem(ped.warehouse_id[0]);
+                if (bloq) return res.status(409).json({ error: bloq, estoque_em_contagem: true });
+            }
             if (!ped || !["sale", "done"].includes(ped.state)) {
                 return res.status(400).json({ error: "Só é possível alterar vendas já lançadas." });
             }
@@ -1881,60 +1947,64 @@ export default async function handler(req, res) {
 
         // AÇÃO: AJUSTAR A QUANTIDADE EM ESTOQUE DE UM PRODUTO NO LOCAL (inventário)
         if (action === "adjust_stock") {
-            const productId = Number(body.product_id) || 0;
-            const locationId = Number(body.location_id) || 0;
-            // vazio/nulo/booleano não pode virar 0 (Number("") e Number(null) dão 0 e zerariam o estoque)
-            const qtdInformada = body.quantity !== null && body.quantity !== undefined && typeof body.quantity !== "boolean" && String(body.quantity).trim() !== "";
-            const newQty = qtdInformada ? Number(body.quantity) : NaN;
-            if (!productId || !locationId) return res.status(400).json({ error: "Produto e local são obrigatórios." });
-            if (!isFinite(newQty) || newQty < 0) return res.status(400).json({ error: "Informe uma quantidade válida (0 ou mais)." });
+            const locId = Number(body.location_id) || 0;
+            // durante a contagem geral do local, o ajuste avulso fica bloqueado (a contagem manda no estoque)
+            const cont = await lerContagem(locId);
+            if (cont) return res.status(409).json({ error: "Há uma contagem de estoque em andamento neste local. Termine ou cancele a contagem para ajustar." });
+            const r = await ajustarEstoqueDoProduto(Number(body.product_id) || 0, locId, body.quantity);
+            if (r.error) return res.status(r.status || 500).json({ error: r.error });
+            return res.status(200).json({ success: true, quantity: r.quantity });
+        }
 
-            // produto que não rastreia inventário não pode ter saldo no Odoo
-            try {
-                const p = await execute("product.product", "read", [[productId]], { fields: ["is_storable"] });
-                if (p && p[0] && p[0].is_storable === false) {
-                    return res.status(400).json({ error: "Este produto não rastreia inventário. No Odoo, ative \"Rastrear inventário\" nele e tente de novo." });
-                }
-            } catch (e) { /* versão do Odoo sem esse campo: segue */ }
-
-            const ctx = { inventory_mode: true, inventory_name: "Ajuste pelo app mobile" };
-            const somaAtual = async () => {
-                const qs = await execute("stock.quant", "search_read", [[
-                    ["product_id", "=", productId],
-                    ["location_id", "child_of", locationId],
-                    ["location_id.usage", "=", "internal"]
-                ]], { fields: ["quantity"] });
-                return (qs || []).reduce((s, q) => s + q.quantity, 0);
-            };
-
-            const atual = await somaAtual();
-            const delta = newQty - atual;
-            if (Math.abs(delta) < 1e-9) return res.status(200).json({ success: true, quantity: atual });
-
-            // o ajuste é feito no próprio local; o saldo que está em sublocais é somado ao total mostrado na tela
-            const exact = await execute("stock.quant", "search_read", [[
-                ["product_id", "=", productId], ["location_id", "=", locationId]
-            ]], { fields: ["id", "quantity"], limit: 1 });
-            const base = exact && exact[0] ? exact[0].quantity : 0;
-            const target = base + delta;
-            if (target < -1e-9) {
-                return res.status(400).json({ error: "Parte desse estoque está em sublocais e não dá para reduzir até essa quantidade por aqui. Ajuste direto no Odoo." });
+        // ---- CONTAGEM GERAL DE ESTOQUE ("Ajuste geral") ----
+        // Produtos da contagem: todos os de venda que rastreiam estoque (suprimentos e serviços ficam de fora)
+        if (action === "get_count_products") {
+            const locId = Number(body.location_id) || 0;
+            if (!locId) return res.status(400).json({ error: "Local é obrigatório." });
+            let produtos;
+            try { produtos = await execute("product.product", "search_read", [[...PRODUCT_BASE_DOMAIN, ["is_storable", "=", true]]], { fields: ["id", "display_name"], limit: 5000 }); }
+            catch (e) { produtos = await execute("product.product", "search_read", [[...PRODUCT_BASE_DOMAIN]], { fields: ["id", "display_name"], limit: 5000 }); }
+            const lista = (produtos || []).sort((x, y) => (x.display_name || "").localeCompare(y.display_name || "", "pt-BR"));
+            return res.status(200).json({ products: lista });
+        }
+        // Começa (ou renova) a contagem: marca o local como "em contagem" e as vendas desse local ficam bloqueadas
+        if (action === "start_stock_count") {
+            const locId = Number(body.location_id) || 0;
+            if (!locId) return res.status(400).json({ error: "Local é obrigatório." });
+            const token = typeof body.token === "string" ? body.token.slice(0, 60) : "";
+            const atual = await lerContagem(locId);
+            if (atual && atual.token !== token) {
+                return res.status(409).json({ error: "Já existe uma contagem de estoque em andamento neste local (iniciada às " + horaLocal(atual.inicio) + "). Aguarde ou peça para quem iniciou terminar.", em_andamento: true });
             }
-
-            let qid;
-            if (exact && exact[0]) {
-                qid = exact[0].id;
-                await execute("stock.quant", "write", [[qid], { inventory_quantity: target }], { context: ctx });
-            } else {
-                qid = await execute("stock.quant", "create", [{ product_id: productId, location_id: locationId, inventory_quantity: target }], { context: ctx });
+            const novo = { token: atual ? atual.token : (Date.now().toString(36) + Math.random().toString(36).slice(2, 10)), inicio: atual ? atual.inicio : Date.now(), ate: Date.now() + CONTAGEM_TTL_MS };
+            await gravarContagem(locId, novo);
+            return res.status(200).json({ success: true, token: novo.token });
+        }
+        if (action === "cancel_stock_count") {
+            const locId = Number(body.location_id) || 0;
+            const atual = await lerContagem(locId);
+            if (atual && atual.token === body.token) await gravarContagem(locId, null);
+            return res.status(200).json({ success: true });
+        }
+        // Aplica um lote da contagem (o app manda em partes por causa do tempo limite do servidor)
+        if (action === "apply_stock_count") {
+            const t0 = Date.now();
+            const locId = Number(body.location_id) || 0;
+            const itens = Array.isArray(body.items) ? body.items : [];
+            if (!locId || itens.length === 0) return res.status(400).json({ error: "Nada para ajustar." });
+            const atual = await lerContagem(locId);
+            if (!atual || atual.token !== body.token) {
+                return res.status(409).json({ error: "A contagem expirou ou foi cancelada. Abra o Ajuste geral de novo (o que você digitou continua salvo)." });
             }
-            await execute("stock.quant", "action_apply_inventory", [[qid]], { context: ctx });
-
-            const depois = await somaAtual();
-            if (Math.abs(depois - newQty) > 1e-6) {
-                return res.status(500).json({ error: "O Odoo não aplicou o ajuste (o produto pode usar lote/série). Confira no Odoo." });
+            await gravarContagem(locId, { ...atual, ate: Date.now() + CONTAGEM_TTL_MS });
+            const feitos = [], falhas = [], restantes = [];
+            for (const it of itens) {
+                if (Date.now() - t0 > 18000) { restantes.push(it); continue; }
+                const r = await ajustarEstoqueDoProduto(Number(it.product_id) || 0, locId, it.quantity);
+                if (r.error) falhas.push({ product_id: Number(it.product_id) || 0, error: r.error });
+                else feitos.push(Number(it.product_id));
             }
-            return res.status(200).json({ success: true, quantity: depois });
+            return res.status(200).json({ success: true, feitos, falhas, restantes });
         }
 
         // AÇÃO: BUSCAR PEDIDOS DE VENDAS
