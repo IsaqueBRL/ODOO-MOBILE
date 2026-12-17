@@ -677,6 +677,22 @@ export default async function handler(req, res) {
             }
             return avisos;
         };
+        // Odoo novo: a conta bancária da EMPRESA ligada à fatura precisa estar marcada como "confiável" para registrar
+        // pagamento. É a conta da própria empresa, então o sistema marca sozinho.
+        const confiarContaBancariaDaFatura = async (invoiceId) => {
+            try {
+                const f = await execute("account.move", "read", [[Number(invoiceId)]], { fields: ["partner_bank_id"] });
+                const bankId = f && f[0] && Array.isArray(f[0].partner_bank_id) ? f[0].partner_bank_id[0] : null;
+                if (!bankId) return false;
+                const defs = await cached("fields_res.partner.bank", TTL_LONG, () => execute("res.partner.bank", "fields_get", [], { attributes: ["type"] })) || {};
+                const campo = ["allow_out_payment", "is_trusted", "trusted"].find(c => defs[c] && defs[c].type === "boolean");
+                if (!campo) return false;
+                const b = await execute("res.partner.bank", "read", [[bankId]], { fields: [campo] });
+                if (b && b[0] && b[0][campo]) return false;
+                await execute("res.partner.bank", "write", [[bankId], { [campo]: true }]);
+                return true;
+            } catch (e) { console.warn("conta bancária não marcada como confiável:", e.message); return false; }
+        };
         // Diário das faturas de venda: "VENDAS SEM NF" (registro numérico, sem valor fiscal). Só para fatura NOVA,
         // ainda provisória e nunca lançada (número "/"): uma fatura que já teve número fica no diário em que nasceu.
         const definirDiarioVendasSemNF = async (invoiceId) => {
@@ -1003,17 +1019,23 @@ export default async function handler(req, res) {
             const excedente = r2(valor - paraFatura);
 
             if (paraFatura > 0.004) {
-                const wizardId = await execute("account.payment.register", "create", [{
-                    journal_id: Number(journal_id),
-                    amount: paraFatura,
-                    payment_date: payment_date || false
-                }], {
-                    context: { active_model: "account.move", active_ids: [Number(order_id)] }
-                });
-                if (!wizardId) return { status: 500, error: "Não foi possível gerar o pagamento no Odoo." };
-                await execute("account.payment.register", "action_create_payments", [[wizardId]], {
-                    context: { active_model: "account.move", active_ids: [Number(order_id)] }
-                });
+                const ctxPag = { active_model: "account.move", active_ids: [Number(order_id)] };
+                const gerarPagamento = async () => {
+                    const wizardId = await execute("account.payment.register", "create", [{
+                        journal_id: Number(journal_id),
+                        amount: paraFatura,
+                        payment_date: payment_date || false
+                    }], { context: ctxPag });
+                    if (!wizardId) { const err = new Error("Não foi possível gerar o pagamento no Odoo."); err.semTentar = true; throw err; }
+                    await execute("account.payment.register", "action_create_payments", [[wizardId]], { context: ctxPag });
+                };
+                await confiarContaBancariaDaFatura(order_id);
+                try { await gerarPagamento(); }
+                catch (e) {
+                    if (e.semTentar) return { status: 500, error: e.message };
+                    if (/confi[áa]vel|trusted/i.test(String(e.message)) && await confiarContaBancariaDaFatura(order_id)) await gerarPagamento();
+                    else throw e;
+                }
             }
 
             // Passou do saldo: o excedente entra como pagamento do cliente sem fatura (= crédito para compras futuras)
